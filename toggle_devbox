@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BACKUP_DIR=".devbox_disabled_backup"
+FILES=(devbox.json devbox.lock .devbox .envrc)
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [OPTION]
+
+Toggle a local Jetify Devbox environment (with or without direnv) in the current directory.
+
+Options:
+  -s, --status     Show current state and exit
+  -h, --help       Show this help message and exit
+  -f, --force      Force toggle by overwriting destination files (only if state is enabled/disabled)
+
+States:
+  enabled          Devbox/direnv files present, no backup directory
+  disabled         Backup directory present, no configuration files
+  inconsistent     Both configuration files and backup exist (manual fix required)
+  uninitialized    Neither configuration files nor backup exist
+
+No options:
+  Toggle between enabled and disabled states (safe mode).
+EOF
+}
+
+detect_state() {
+  local have_files=false
+  local backup_exists=false
+
+  for f in "${FILES[@]}"; do
+    if [ -e "$f" ]; then
+      have_files=true
+      break
+    fi
+  done
+
+  if [ -d "$BACKUP_DIR" ]; then
+    backup_exists=true
+  fi
+
+  if $have_files && ! $backup_exists; then
+    echo "enabled"
+  elif ! $have_files && $backup_exists; then
+    echo "disabled"
+  elif $have_files && $backup_exists; then
+    echo "inconsistent"
+  else
+    echo "uninitialized"
+  fi
+}
+
+run_direnv_reload() {
+  if command -v direnv >/dev/null 2>&1; then
+    direnv reload >/dev/null 2>&1 || true
+  fi
+}
+
+run_direnv_allow() {
+  if command -v direnv >/dev/null 2>&1; then
+    direnv allow . >/dev/null 2>&1 || true
+  fi
+}
+
+FORCE=false
+
+if [ $# -gt 1 ]; then
+  echo "[ERROR] Invalid usage."
+  usage
+  exit 1
+fi
+
+case "${1:-}" in
+  "" ) ;; # toggle
+  -h|--help )
+    usage
+    exit 0
+    ;;
+  -s|--status )
+    STATE="$(detect_state)"
+    echo "Current state: $STATE"
+    exit 0
+    ;;
+  -f|--force )
+    FORCE=true
+    ;;
+  * )
+    echo "[ERROR] Unknown option: ${1}"
+    usage
+    exit 1
+    ;;
+esac
+
+STATE="$(detect_state)"
+echo "Current state: $STATE"
+
+if [ "$STATE" = "inconsistent" ]; then
+  echo "[ERROR] Both configuration files and backup directory exist."
+  echo "        Resolve manually before toggling."
+  exit 1
+fi
+
+if [ "$STATE" = "uninitialized" ]; then
+  echo "[ERROR] No configuration files and no backup directory found."
+  echo "        Nothing to toggle."
+  exit 1
+fi
+
+if [ "$STATE" = "enabled" ]; then
+  echo "[INFO] Deactivating Devbox/direnv..."
+
+  if ! $FORCE; then
+    # Check backup dir is empty (or doesn't exist) BEFORE mkdir
+    if [ -d "$BACKUP_DIR" ]; then
+      shopt -s dotglob nullglob
+      backup_contents=("$BACKUP_DIR"/*)
+      shopt -u dotglob nullglob
+
+      if [ "${#backup_contents[@]}" -gt 0 ]; then
+        echo "[ERROR] Backup directory '$BACKUP_DIR' is not empty."
+        echo "        Refusing to overwrite. Use --force to override."
+        exit 1
+      fi
+    fi
+  fi
+
+  mkdir -p "$BACKUP_DIR"
+
+  for f in "${FILES[@]}"; do
+    if [ -e "$f" ]; then
+      if $FORCE && [ -e "$BACKUP_DIR/$f" ]; then
+        rm -rf -- "$BACKUP_DIR/$f"
+      fi
+      mv -- "$f" "$BACKUP_DIR/"
+    fi
+  done
+
+  run_direnv_reload
+  echo "[OK] Devbox disabled."
+
+elif [ "$STATE" = "disabled" ]; then
+  echo "[INFO] Reactivating Devbox/direnv..."
+
+  shopt -s dotglob nullglob
+
+  if ! $FORCE; then
+    for f in "$BACKUP_DIR"/*; do
+      [ -e "$f" ] || continue
+      base="$(basename "$f")"
+
+      if [ -e "./$base" ]; then
+        echo "[ERROR] Refusing to overwrite existing './$base'."
+        echo "        Use --force to override."
+        shopt -u dotglob nullglob
+        exit 1
+      fi
+    done
+  else
+    for f in "$BACKUP_DIR"/*; do
+      [ -e "$f" ] || continue
+      base="$(basename "$f")"
+      if [ -e "./$base" ]; then
+        rm -rf -- "./$base"
+      fi
+    done
+  fi
+
+  mv -- "$BACKUP_DIR"/* .
+
+  shopt -u dotglob nullglob
+
+  rmdir "$BACKUP_DIR" 2>/dev/null || true
+
+  run_direnv_allow
+  run_direnv_reload
+  echo "[OK] Devbox enabled."
+fi
